@@ -82,6 +82,56 @@ function editTicket(t){
   showModal('Редактировать заявку SD-'+t.id,`<form id="edit-form" class="ticket-form"><label>Тема<input name="subject" minlength="3" maxlength="200" required value="${esc(t.subject)}"></label><label>Описание<textarea name="description" minlength="5" maxlength="10000" required>${esc(t.description)}</textarea></label><label>Категория<select name="category" required>${currentCategory}${categories.map(c=>`<option value="${c.id}" ${c.id===t.category_id?'selected':''}>${esc(c.name)}</option>`).join('')}</select></label><label>Приоритет<select name="priority">${Object.entries(priorityNames).map(([key,name])=>`<option value="${key}" ${key===t.priority?'selected':''}>${name}</option>`).join('')}</select></label><button class="primary" type="submit">Сохранить</button></form>`);
   const form=modal.querySelector('#edit-form');form.onsubmit=async e=>{e.preventDefault();const f=new FormData(form);const subject=String(f.get('subject')).trim(),description=String(f.get('description')).trim();if(subject.length<3||description.length<5)return alert('Тема должна содержать не менее 3 символов, описание — не менее 5.');const button=form.querySelector('button');button.disabled=true;try{await saveTicketChanges(t,{subject,description,category_id:Number(f.get('category')),priority:f.get('priority')})}finally{button.disabled=false}};
 }
-$('#new').onclick=()=>{if(!profile)return alert('Сначала войдите и настройте базу данных.');showModal('Создать заявку',`<form id="ticket-form" class="ticket-form"><label>Тема<input name="subject" minlength="3" maxlength="200" required></label><label>Описание<textarea name="description" minlength="5" maxlength="10000" required></textarea></label><label>Категория<select name="category" required>${categories.map(c=>`<option value="${c.id}">${esc(c.name)}</option>`).join('')}</select></label><label>Приоритет<select name="priority"><option value="medium">Средний</option><option value="low">Низкий</option><option value="high">Высокий</option></select></label><button class="primary" type="submit">Создать заявку</button></form>`);modal.querySelector('form').onsubmit=async e=>{e.preventDefault();const f=new FormData(e.target),btn=e.target.querySelector('button');btn.disabled=true;const r=await client.from('sd_tickets').insert({subject:String(f.get('subject')).trim(),description:String(f.get('description')).trim(),category_id:Number(f.get('category')),priority:f.get('priority'),requester_id:session.user.id});btn.disabled=false;if(r.error)return fail(r.error);modal.close();await refresh()}};
+const attachmentTypes={jpg:'image/jpeg',jpeg:'image/jpeg',png:'image/png',pdf:'application/pdf',txt:'text/plain',docx:'application/vnd.openxmlformats-officedocument.wordprocessingml.document'};
+function checkAttachment(file){
+  if(!file)return null;
+  const ext=file.name.split('.').pop().toLowerCase();
+  if(!file.name.includes('.')||!attachmentTypes[ext])throw new Error('Разрешены только JPG, PNG, PDF, TXT и DOCX.');
+  if(file.size<1||file.size>5242880)throw new Error('Размер файла должен быть больше нуля и не превышать 5 МБ.');
+  if(file.name.length>200)throw new Error('Имя файла слишком длинное: не более 200 символов.');
+  return ext;
+}
+async function uploadTicketAttachment(ticketId,file){
+  const ext=checkAttachment(file),userId=session.user.id;
+  const path=`${ticketId}/${userId}/${crypto.randomUUID()}.${ext==='jpeg'?'jpg':ext}`;
+  const upload=await client.storage.from('sd-attachments').upload(path,file,{contentType:attachmentTypes[ext],upsert:false});
+  if(upload.error)throw upload.error;
+  try{
+    const record=await client.from('sd_attachments').insert({ticket_id:ticketId,uploader_id:userId,original_name:file.name,object_path:path,file_size:file.size});
+    if(record.error)throw record.error;
+  }catch(error){
+    const cleanup=await client.storage.from('sd-attachments').remove([path]);
+    if(cleanup.error)console.error('Не удалось удалить временный файл:',cleanup.error);
+    throw error;
+  }
+}
+$('#new').onclick=()=>{
+  if(!profile)return alert('Сначала войдите и настройте базу данных.');
+  showModal('Создать заявку',`<form id="ticket-form" class="ticket-form"><label>Тема<input name="subject" minlength="3" maxlength="200" required></label><label>Описание<textarea name="description" minlength="5" maxlength="10000" required></textarea></label><div class="create-attachment"><label class="attach-button" for="new-attachment"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 11.5 12 20.5a6 6 0 0 1-8.5-8.5L13.2 2.3a4 4 0 0 1 5.7 5.7l-9.7 9.7a2 2 0 0 1-2.8-2.8l8.5-8.5"/></svg> Прикрепить файл</label><input id="new-attachment" class="visually-hidden-input" type="file" name="attachment" accept=".jpg,.jpeg,.png,.pdf,.txt,.docx"><span id="attachment-name">Файл не выбран</span><small>Один файл до 5 МБ: JPG, PNG, PDF, TXT или DOCX. Другие файлы можно добавить после создания заявки.</small></div><label>Категория<select name="category" required>${categories.map(c=>`<option value="${c.id}">${esc(c.name)}</option>`).join('')}</select></label><label>Приоритет<select name="priority"><option value="medium">Средний</option><option value="low">Низкий</option><option value="high">Высокий</option></select></label><button class="primary" type="submit">Создать заявку</button></form>`);
+  const form=modal.querySelector('#ticket-form'),input=form.querySelector('#new-attachment'),label=form.querySelector('#attachment-name');
+  input.onchange=()=>{label.textContent=input.files[0]?.name||'Файл не выбран'};
+  form.onsubmit=async e=>{
+    e.preventDefault();const f=new FormData(form),file=input.files[0];
+    const subject=String(f.get('subject')).trim(),description=String(f.get('description')).trim();
+    if(subject.length<3||description.length<5)return alert('Тема должна содержать не менее 3 символов, описание — не менее 5.');
+    try{checkAttachment(file)}catch(err){return alert(err.message)}
+    const btn=form.querySelector('button[type="submit"]');btn.disabled=true;btn.textContent='Создание...';
+    let id;
+    try{
+      const result=await client.from('sd_tickets').insert({subject,description,category_id:Number(f.get('category')),priority:f.get('priority'),requester_id:session.user.id}).select('id').single();
+      if(result.error)throw result.error;
+      id=result.data.id;
+    }catch(error){
+      console.error(error);modal.close();await refresh();
+      alert('Не удалось подтвердить создание заявки. Проверьте список заявок перед повторной отправкой. Подробности: '+(error?.message||'ошибка соединения'));
+      return;
+    }
+    let uploadError=null;
+    if(file){btn.textContent='Загрузка файла...';try{await uploadTicketAttachment(id,file)}catch(error){console.error(error);uploadError=error}}
+    modal.close();await refresh();
+    if(uploadError)alert(`Заявка SD-${id} создана, но файл не удалось прикрепить. Откройте её и попробуйте добавить файл ещё раз. Подробности: ${uploadError.message||'ошибка соединения'}`);
+    else alert(`Заявка SD-${id} создана${file?' с вложением':''}.`);
+  };
+};
 async function loadAdmin(){if(profile?.role!=='admin')return;const area=$('#admin-area');area.innerHTML='<section class="panel"><div class="panel-head">Загрузка...</div></section>';const [p,c,logs]=await Promise.all([client.from('sd_profiles').select('id,email,display_name,role').order('created_at'),client.from('sd_categories').select('*').order('name'),client.from('sd_audit_log').select('actor_id,action,details,created_at').order('created_at',{ascending:false}).limit(100)]);if(p.error||c.error||logs.error){area.textContent='Ошибка загрузки';return}area.innerHTML=`<section class="panel admin-block"><h2>Пользователи</h2><p>Новые пользователи появляются здесь после первого входа.</p>${p.data.map(u=>`<div class="admin-row"><span>${esc(u.display_name||u.email)}<small>${esc(u.email)}</small></span><select data-user="${esc(u.id)}">${Object.entries(roleNames).map(([k,v])=>`<option value="${k}" ${k===u.role?'selected':''}>${v}</option>`).join('')}</select></div>`).join('')}</section><section class="panel admin-block"><h2>Категории</h2>${c.data.map(x=>`<div class="admin-row"><span>${esc(x.name)}${x.active?'':' (отключена)'}</span><button class="login" data-cat="${x.id}" data-active="${x.active}">${x.active?'Отключить':'Включить'}</button></div>`).join('')}<form id="category-form" class="category-form"><input name="name" maxlength="100" placeholder="Новая категория" required><button class="primary">Добавить</button></form></section><section class="panel admin-block"><h2>Журнал действий</h2><p>Последние 100 событий. Обновите страницу для получения новых записей.</p><div class="audit-list">${logs.data.map(log=>{const actor=p.data.find(u=>u.id===log.actor_id), d=log.details||{};let target=d.ticket_id?'Заявка SD-'+d.ticket_id:d.category_name?'Категория: '+d.category_name:d.user_id?'Пользователь: '+(p.data.find(u=>u.id===d.user_id)?.email||'не найден'):'';return `<div class="audit-row"><div><strong>${esc(actor?.display_name||actor?.email||'Пользователь недоступен')}</strong><span>${esc(displayEvent(log.action))}${target?' · '+esc(target):''}</span></div><time>${new Date(log.created_at).toLocaleString('ru-RU')}</time></div>`}).join('')||'<p>Записей пока нет.</p>'}</div></section>`;area.querySelectorAll('[data-user]').forEach(x=>x.onchange=async()=>{const r=await client.rpc('sd_set_role',{p_user:x.dataset.user,p_role:x.value});if(r.error)fail(r.error);else alert('Роль обновлена');loadAdmin()});area.querySelectorAll('[data-cat]').forEach(x=>x.onclick=async()=>{const r=await client.from('sd_categories').update({active:x.dataset.active!=='true'}).eq('id',Number(x.dataset.cat));if(r.error)fail(r.error);await refresh();loadAdmin()});area.querySelector('#category-form').onsubmit=async e=>{e.preventDefault();let r=await client.from('sd_categories').insert({name:new FormData(e.target).get('name').trim()});if(r.error)fail(r.error);await refresh();loadAdmin()}}
 document.querySelectorAll('.nav').forEach(b=>b.addEventListener('click',()=>setView(b.dataset.view)));if(window.supabase){client=window.supabase.createClient(projectUrl,publicKey);client.auth.getSession().then(({data,error})=>{if(error)fail(error);session=data.session;$('#login').hidden=!!session;$('#logout').hidden=!session;refresh()});client.auth.onAuthStateChange((_e,s)=>{session=s;$('#login').hidden=!!s;$('#logout').hidden=!s;setTimeout(refresh,0)});$('#login').onclick=async()=>{const {error}=await client.auth.signInWithOAuth({provider:'google',options:{redirectTo:location.href.split('?')[0].split('#')[0],queryParams:{prompt:'select_account'}}});if(error)fail(error)};$('#logout').onclick=()=>client.auth.signOut()}else{notice('Не удалось загрузить библиотеку','Проверьте подключение к интернету и обновите страницу.')}
