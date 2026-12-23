@@ -21,10 +21,12 @@ async function ticketDetail(id){
   const t=tickets.find(x=>x.id===id);if(!t)return;
   const results=await Promise.all([
     client.rpc('sd_get_ticket_history',{p_ticket_id:id}),
-    profile?.role==='admin'?client.from('sd_profiles').select('id,display_name,email,role').in('role',['agent','admin']).order('display_name'):Promise.resolve({data:[]})
+    profile?.role==='admin'?client.from('sd_profiles').select('id,display_name,email,role').in('role',['agent','admin']).order('display_name'):Promise.resolve({data:[]}),
+    client.from('sd_attachments').select('id,original_name,object_path,file_size,created_at').eq('ticket_id',id).order('created_at')
   ]);
-  if(results[0].error||results[1].error){fail(results[0].error||results[1].error);return}
-  const history=results[0].data,agents=results[1].data;
+  if(results.some(r=>r.error)){fail(results.find(r=>r.error).error);return}
+  const history=results[0].data,agents=results[1].data,files=results[2].data;
+  const canAttach=profile?.role==='admin'||t.requester_id===session.user.id||t.assignee_id===session.user.id;
   const canEdit=t.status==='new'&&(profile?.role==='admin'||(t.requester_id===session.user.id&&!t.assignee_id));
   const canAssign=profile?.role==='admin'&&['new','in_progress','review'].includes(t.status);
   let actions='';
@@ -34,7 +36,40 @@ async function ticketDetail(id){
   const next={new:['in_progress','rejected'],in_progress:['review','rejected'],review:['closed','rejected']}[t.status]||[];
   if(profile?.role==='admin'||(profile?.role==='agent'&&t.assignee_id===session.user.id))actions+=next.filter(x=>!(x==='in_progress'&&(!t.assignee_id||profile?.role==='agent'))).map(x=>`<button type="button" class="login change-status" data-status="${x}">${esc(statusNames[x])}</button>`).join(' ');
   const assignment=canAssign?`<form id="assign-form" class="assign-form"><label for="assignee">Исполнитель</label><div class="assign-controls"><select id="assignee" name="assignee"><option value="">Не назначен</option>${agents.map(a=>`<option value="${esc(a.id)}" ${a.id===t.assignee_id?'selected':''}>${esc(a.display_name||a.email)}${a.display_name&&a.email?' — '+esc(a.email):''}</option>`).join('')}${t.assignee_id&&!agents.some(a=>a.id===t.assignee_id)?`<option value="${esc(t.assignee_id)}" selected>Текущий исполнитель (роль изменена)</option>`:''}</select><button class="login" type="submit">Назначить</button></div></form>`:`<p class="assignee-label">Исполнитель: ${t.assignee_id?(t.assignee_id===session.user.id?'вы':'назначен'):'не назначен'}</p>`;
-  showModal('Заявка SD-'+id,`<h3>${esc(t.subject)}</h3><p class="detail-desc">${esc(t.description)}</p><p>Статус: <b>${esc(statusNames[t.status])}</b> · Приоритет: ${esc(priorityNames[t.priority])}</p>${assignment}<div class="actions">${actions}</div><h3>История</h3><div class="history">${history.map(h=>`<p><strong>${esc(h.actor_name||'Пользователь')}</strong> · ${new Date(h.created_at).toLocaleString('ru-RU')}<br>${esc(displayEvent(h.event))}</p>`).join('')||'Нет событий'}</div>`);
+  showModal('Заявка SD-'+id,`<h3>${esc(t.subject)}</h3><p class="detail-desc">${esc(t.description)}</p><p>Статус: <b>${esc(statusNames[t.status])}</b> · Приоритет: ${esc(priorityNames[t.priority])}</p>${assignment}<div class="actions">${actions}</div><h3>Вложения</h3>${canAttach?`<div class="file-list">${files.length?files.map(f=>`<button type="button" class="file-link" data-file="${esc(f.id)}">${esc(f.original_name)} <span>${(f.file_size/1024/1024).toFixed(2)} МБ · Скачать</span></button>`).join(''):'<p>Файлов пока нет.</p>'}</div><form id="attachment-form" class="attachment-form"><label>Добавить файл <input type="file" name="attachment" accept=".jpg,.jpeg,.png,.pdf,.txt,.docx" required></label><small>До 5 МБ: JPG, PNG, PDF, TXT или DOCX.</small><button type="submit" class="login">Загрузить</button></form>`:'<p class="attachment-note">Вложения доступны автору, назначенному исполнителю и администратору.</p>'}<h3>История</h3><div class="history">${history.map(h=>`<p><strong>${esc(h.actor_name||'Пользователь')}</strong> · ${new Date(h.created_at).toLocaleString('ru-RU')}<br>${esc(displayEvent(h.event))}</p>`).join('')||'Нет событий'}</div>`);
+  modal.querySelectorAll('[data-file]').forEach(button=>button.onclick=async()=>{
+    const file=files.find(f=>f.id===button.dataset.file);if(!file)return;
+    button.disabled=true;
+    try{
+      const result=await client.storage.from('sd-attachments').createSignedUrl(file.object_path,60,{download:file.original_name});
+      if(result.error)throw result.error;
+      const link=document.createElement('a');link.href=result.data.signedUrl;link.rel='noopener';link.download=file.original_name;document.body.append(link);link.click();link.remove();
+    }catch(e){fail(e)}finally{button.disabled=false}
+  });
+  const attachForm=modal.querySelector('#attachment-form');
+  if(attachForm)attachForm.onsubmit=async e=>{
+    e.preventDefault();const file=attachForm.querySelector('input').files[0];if(!file)return;
+    const types={jpg:'image/jpeg',jpeg:'image/jpeg',png:'image/png',pdf:'application/pdf',txt:'text/plain',docx:'application/vnd.openxmlformats-officedocument.wordprocessingml.document'};
+    const ext=file.name.split('.').pop().toLowerCase();
+    if(!types[ext]||!file.name.includes('.'))return alert('Разрешены только JPG, PNG, PDF, TXT и DOCX.');
+    if(file.size<1||file.size>5242880)return alert('Размер файла должен быть больше нуля и не превышать 5 МБ.');
+    if(file.name.length>200)return alert('Имя файла слишком длинное: не более 200 символов.');
+    const button=attachForm.querySelector('button');button.disabled=true;button.textContent='Загрузка...';
+    let path='';let uploaded=false;
+    try{
+      const uuid=crypto.randomUUID();path=`${id}/${session.user.id}/${uuid}.${ext==='jpeg'?'jpg':ext}`;
+      const upload=await client.storage.from('sd-attachments').upload(path,file,{contentType:types[ext],upsert:false});
+      if(upload.error)throw upload.error;uploaded=true;
+      const record=await client.from('sd_attachments').insert({ticket_id:id,uploader_id:session.user.id,original_name:file.name,object_path:path,file_size:file.size});
+      if(record.error){
+        const cleanup=await client.storage.from('sd-attachments').remove([path]);
+        if(cleanup.error)console.error('Не удалось удалить временный файл:',cleanup.error);
+        throw record.error;
+      }
+      modal.close();await refresh();await ticketDetail(id);
+    }catch(error){console.error(error);alert('Не удалось загрузить файл: '+(error?.message||'проверьте соединение')+(uploaded?' Если ошибка повторится, проверьте настройку хранилища.':''));}
+    finally{button.disabled=false;button.textContent='Загрузить'}
+  };
   modal.querySelector('#claim')?.addEventListener('click',async()=>{const r=await client.from('sd_tickets').update({status:'in_progress',assignee_id:session.user.id}).eq('id',id).eq('status','new').is('assignee_id',null).select('id');if(r.error)return fail(r.error);modal.close();if(!r.data.length)alert('Заявка уже занята или недоступна.');await refresh()});
   modal.querySelector('#start')?.addEventListener('click',()=>saveTicketChanges(t,{status:'in_progress'}));
   modal.querySelectorAll('.change-status').forEach(b=>b.onclick=()=>saveTicketChanges(t,{status:b.dataset.status}));
